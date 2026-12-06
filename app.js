@@ -7,6 +7,7 @@
     for (const k in views) views[k].hidden = k !== name;
     $("#tab-dash").classList.toggle("on", name === "dash");
     $("#tab-analyze").classList.toggle("on", name !== "dash");
+    document.body.style.overflow = name === "story" ? "hidden" : "";
     window.scrollTo(0, 0);
   };
   document.querySelectorAll(".tab[data-view]").forEach((t) => t.addEventListener("click", () => show(t.dataset.view)));
@@ -14,11 +15,50 @@
   const CFG = { quick: { depth: 8, ms: 150 }, standard: { depth: 10, ms: 300 }, thorough: { depth: 12, ms: 700 } };
   const DRAWS = new Set(["agreed", "repetition", "stalemate", "insufficient", "50move", "timevsinsufficient"]);
   const START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const nextFrame = (fn) => (window.requestAnimationFrame ? window.requestAnimationFrame(fn) : setTimeout(fn, 16));
 
   let run = 0, pool = [], state = null;
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+  const cap = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
+  const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
+
+  // ================= 15. Sound effects =================
+  let audioCtx = null;
+  function playSound(kind) {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      const t = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      if (kind === "swipe") {
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(440, t);
+        osc.frequency.exponentialRampToValueAtTime(660, t + 0.09);
+        gain.gain.setValueAtTime(0.045, t);
+        gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.12);
+        osc.start(t); osc.stop(t + 0.13);
+      } else if (kind === "success") {
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(523.25, t);
+        osc.frequency.setValueAtTime(783.99, t + 0.11);
+        gain.gain.setValueAtTime(0.07, t);
+        gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.32);
+        osc.start(t); osc.stop(t + 0.33);
+      } else {
+        osc.type = "square";
+        osc.frequency.setValueAtTime(300, t);
+        gain.gain.setValueAtTime(0.03, t);
+        gain.gain.exponentialRampToValueAtTime(0.0008, t + 0.08);
+        osc.start(t); osc.stop(t + 0.09);
+      }
+    } catch (_) { /* audio is a nice-to-have, never fatal */ }
+  }
 
   // ================= Data =================
   async function fetchGames(user, type, limit) {
@@ -41,6 +81,36 @@
     return out;
   }
 
+  // All-time record, straight from chess.com. Best effort: failures just hide the card's all-time numbers.
+  async function fetchStats(user) {
+    const res = await fetch(`https://api.chess.com/pub/player/${encodeURIComponent(user)}/stats`);
+    if (!res.ok) return null;
+    const j = await res.json();
+    const modes = ["chess_rapid", "chess_blitz", "chess_bullet", "chess_daily"];
+    let win = 0, loss = 0, draw = 0, best = null;
+    for (const m of modes) {
+      const r = j && j[m] && j[m].record;
+      if (!r) continue;
+      win += r.win || 0; loss += r.loss || 0; draw += r.draw || 0;
+    }
+    for (const m of modes) {
+      const rating = j && j[m] && j[m].best && j[m].best.rating;
+      if (rating && (!best || rating > best.rating)) best = { rating, mode: m.replace("chess_", "") };
+    }
+    const total = win + loss + draw;
+    return total ? { win, loss, draw, total, best } : null;
+  }
+
+  function terminationOf(pgn) {
+    const m = String(pgn).match(/\[Termination\s+"([^"]+)"\]/i);
+    const t = (m ? m[1] : "").toLowerCase();
+    if (/time forfeit|timeout|time out|abandon/.test(t)) return "time";
+    if (/checkmate/.test(t)) return "checkmate";
+    if (/resign/.test(t)) return "resign";
+    if (/stalemate|repetition|agreement|insufficient|50 move|fifty/.test(t)) return "draw";
+    return "other";
+  }
+
   function parseGame(g, user) {
     try {
       const me = g.white.username.toLowerCase() === user ? "white" : "black";
@@ -60,14 +130,35 @@
         oppName: g[opp].username, oppRating: g[opp].rating, myRating: g[me].rating,
         result: g[me].result, mate: g[opp].result === "checkmated" && replay.in_checkmate(),
         myMoves: Math.ceil(moves.length / 2), timeClass: g.time_class, ended: g.end_time,
+        termination: terminationOf(g.pgn),
       };
     } catch (_) { return null; } // a malformed game is skipped, never fatal
   }
   const outcome = (g) => (g.result === "win" ? "win" : DRAWS.has(g.result) ? "draw" : "loss");
 
-  const cacheKey = (g) => `chessrecap:v2:${state.user}:${state.cfg.depth}:${g.url}`;
-  const loadCache = (g) => { try { return JSON.parse(localStorage.getItem(cacheKey(g))); } catch (_) { return null; } };
-  const saveCache = (g, r) => { try { localStorage.setItem(cacheKey(g), JSON.stringify(r)); } catch (_) {} };
+  const gameCacheKey = (g) => `chessrecap:v3:${state.user}:${state.cfg.depth}:${g.url}`;
+  const loadGameCache = (g) => { try { return JSON.parse(localStorage.getItem(gameCacheKey(g))); } catch (_) { return null; } };
+  const saveGameCache = (g, r) => { try { localStorage.setItem(gameCacheKey(g), JSON.stringify(r)); } catch (_) {} };
+
+  // ================= 14. Whole-recap cache =================
+  const SUMMARY_TTL = 12 * 60 * 60 * 1000;
+  const summaryKey = (user, type, depth) => `chessrecap:v3:summary:${user}:${type}:${depth}`;
+  function loadSummary(user, type, depth) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(summaryKey(user, type, depth)));
+      if (!raw || !raw.ts || Date.now() - raw.ts > SUMMARY_TTL || !Array.isArray(raw.games) || !raw.games.length) return null;
+      return raw;
+    } catch (_) { return null; }
+  }
+  function saveSummary() {
+    if (!state || state.engineFailed || !state.games.length) return;
+    try {
+      localStorage.setItem(summaryKey(state.user, state.typeKey, state.depthKey), JSON.stringify({
+        ts: Date.now(), games: state.games, results: state.results, stats: state.stats,
+        realPuzzle: state.realPuzzle || null,
+      }));
+    } catch (_) { /* quota or private mode, ignore */ }
+  }
 
   // ================= Dashboard list + status =================
   const ROAD_TEXT = { wait: "Waiting", prog: "In progress", done: "Completed", na: "Unavailable" };
@@ -96,42 +187,77 @@
     const myRun = ++run;
     pool.forEach((e) => e.terminate()); pool = [];
     try { history.replaceState(null, "", "?user=" + encodeURIComponent(user)); } catch (_) {}
-    state = { user, games: [], results: {}, done: 0, total: 0, engineFailed: false, running: true, cfg: CFG[$("#depth").value] };
+    const typeKey = $("#type").value, depthKey = $("#depth").value;
+    state = {
+      user, games: [], results: {}, done: 0, total: 0, engineFailed: false, running: false,
+      stats: null, realPuzzle: null, cfg: CFG[depthKey], typeKey, depthKey,
+    };
     landingError("");
     ["rating", "accuracy", "brilliant", "mate"].forEach((k) => setRoad(k, "wait"));
     $("#banner").hidden = true;
     $("#progress").hidden = false; $("#progress").removeAttribute("value");
-    setStatus("Fetching your last 25 games from chess.com…");
+    setStatus("Checking for a saved recap…");
     show("analyze");
     loadPuzzle(0);
 
-    let raw;
-    try { raw = await fetchGames(user, $("#type").value, 25); }
-    catch (err) {
+    // 14. A full recap from the last 12 hours means no network and no engine at all.
+    const cached = loadSummary(user, typeKey, depthKey);
+    if (cached) {
+      state.games = cached.games;
+      state.results = cached.results || {};
+      state.stats = cached.stats || null;
+      state.total = state.games.length;
+      state.done = state.total;
+      $("#progress").hidden = true;
+      setRoad("rating", "done"); setRoad("mate", "done");
+      if (cached.engineFailed) {
+        setRoad("accuracy", "na"); setRoad("brilliant", "na");
+        setStatus("Loaded your saved recap. Engine data was unavailable when it was saved.", "bad");
+      } else {
+        setRoad("accuracy", "done"); setRoad("brilliant", "done");
+        setStatus("Loaded your saved recap — no re-analysis needed.", "ok");
+      }
+      const d = derive();
+      $("#badge").textContent = `⚡ @${user}: ${d.wins.length} wins, ${state.games.length} games`;
+      if (cached.realPuzzle) setRealPuzzle(cached.realPuzzle);
+      $("#banner").hidden = false;
+      return;
+    }
+
+    setStatus("Fetching your last 25 games from chess.com…");
+    let raw, stats = null;
+    try {
+      [raw, stats] = await Promise.all([
+        fetchGames(user, typeKey, 25),
+        fetchStats(user).catch(() => null),
+      ]);
+    } catch (err) {
       landingError(err.message === "not-found" ? `There is no chess.com player called "${user}".` : "Couldn't reach chess.com. Check your connection and try again.");
       return;
     }
     if (myRun !== run) return;
 
+    state.stats = stats;
     state.games = raw.map((g) => parseGame(g, user)).filter(Boolean);
     if (!state.games.length) { landingError("No finished standard games found for that player and filter."); return; }
     state.total = state.games.length;
     for (const g of state.games) {
-      const c = loadCache(g);
+      const c = loadGameCache(g);
       if (c) { state.results[g.url] = c; state.done++; }
     }
     const d = derive();
     $("#badge").textContent = `⚡ @${user}: ${d.wins.length} wins, ${state.games.length} games`;
     setRoad("rating", "done"); setRoad("mate", "done");
     setRoad("accuracy", "prog"); setRoad("brilliant", "prog");
+    state.running = true;
     update();
     await analyzeAll(myRun);
     if (myRun !== run) return;
     state.running = false;
-    finish();
+    await finish();
   }
 
-  function finish() {
+  async function finish() {
     $("#progress").hidden = true;
     if (state.engineFailed) {
       setRoad("accuracy", "na"); setRoad("brilliant", "na");
@@ -140,6 +266,12 @@
       setRoad("accuracy", "done"); setRoad("brilliant", "done");
       setStatus("✓ Analysis complete", "ok");
     }
+    if (!state.engineFailed) {
+      setStatus("Picking a puzzle from one of your games…");
+      await prepareRealPuzzle();
+      setStatus("✓ Analysis complete", "ok");
+    }
+    saveSummary();
     $("#banner").hidden = false;
   }
 
@@ -167,10 +299,10 @@
         try {
           const res = await analyzeGame(engine, g, state.cfg, () => myRun === run);
           if (myRun !== run) return;
-          state.results[g.url] = res; saveCache(g, res);
+          state.results[g.url] = res; saveGameCache(g, res);
         } catch (_) {
           if (myRun !== run) return;
-          state.results[g.url] = { failed: true, brilliants: [], accuracy: null };
+          state.results[g.url] = { failed: true, brilliants: [], blunders: [], accuracy: null };
         }
         state.done++; update();
       }
@@ -184,6 +316,50 @@
       }).catch(() => {}));
     }
     await Promise.all([work(first.engine), ...helpers]);
+  }
+
+  // ================= 12. Real puzzle from a blunder =================
+  function findBlunder() {
+    let best = null;
+    for (const g of state.games) {
+      const r = state.results[g.url];
+      if (!r || r.failed) continue;
+      for (const b of r.blunders || []) {
+        if (!g.moves[b.ply + 1]) continue; // needs the opponent's reply to punish it
+        if (!best || b.drop > best.b.drop) best = { g, b };
+      }
+    }
+    return best;
+  }
+
+  async function prepareRealPuzzle() {
+    const found = findBlunder();
+    if (!found) { state.realPuzzle = null; return; }
+    const { g, b } = found;
+    let uci = null;
+    try {
+      if (pool[0] && typeof pool[0].bestMove === "function") {
+        uci = await pool[0].bestMove(b.fenAfter, state.cfg.depth, state.cfg.ms);
+      }
+    } catch (_) { uci = null; }
+    if (!uci) {
+      const reply = g.moves[b.ply + 1];
+      if (reply) uci = reply.from + reply.to + (reply.promotion || "");
+    }
+    if (!uci) { state.realPuzzle = null; return; }
+    const probe = new Chess(b.fenAfter);
+    const mv = probe.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] });
+    if (!mv) { state.realPuzzle = null; return; }
+    state.realPuzzle = {
+      name: "Punish your blunder",
+      tag: "From your games",
+      goal: `In one of your games you played ${b.san} here. Find the move that punishes it.`,
+      fen: b.fenAfter,
+      line: [uci],
+      done: `${mv.san} is the move that punishes it. ${b.san} cost you roughly ${b.drop}% of your winning chances.`,
+      local: true,
+    };
+    setRealPuzzle(state.realPuzzle);
   }
 
   // ================= Puzzle =================
@@ -202,11 +378,18 @@
       line: ["h8g7", "h5h4", "g7f6", "a6b6", "f6e5", "b6c6", "e5f4"],
       done: "The white king chases the h-pawn and supports its own c-pawn at once. Draw." },
   ];
-  let pz = null, pzIndex = 0;
+  let pz = null, pzIndex = 0, pzList = PUZZLES;
+
+  function setRealPuzzle(p) {
+    if (!p) return;
+    pzList = [p].concat(PUZZLES);
+    pzIndex = 0;
+    loadPuzzle(0);
+  }
 
   function loadPuzzle(i) {
-    pzIndex = i % PUZZLES.length;
-    const p = PUZZLES[pzIndex], chess = new Chess(p.fen);
+    pzIndex = ((i % pzList.length) + pzList.length) % pzList.length;
+    const p = pzList[pzIndex], chess = new Chess(p.fen);
     pz = { p, chess, sel: null, step: 0, solved: false, busy: false, promo: null, flip: chess.turn() === "b" };
     $("#pz-name").textContent = p.name;
     $("#pz-chip").textContent = p.tag;
@@ -227,6 +410,7 @@
     $("#pz-msg").textContent = msg;
     $("#pz-answer").textContent = "Next puzzle";
     drawPuzzle();
+    playSound("success");
     if (auto) setTimeout(() => { if (pz === cur) loadPuzzle(pzIndex + 1); }, 2200);
   }
 
@@ -298,10 +482,12 @@
     solved(`Answer: ${sans.join(" ")}`, false);
   });
 
-  // ================= Story =================
+  // ================= Story data =================
   function derive() {
     const games = state.games;
     const wins = games.filter((g) => outcome(g) === "win");
+    const losses = games.filter((g) => outcome(g) === "loss");
+    const draws = games.filter((g) => outcome(g) === "draw");
     const bigWin = [...wins].sort((a, b) => b.oppRating - a.oppRating)[0] || null;
     const fastMate = wins.filter((g) => g.mate).sort((a, b) => a.myMoves - b.myMoves)[0] || null;
     let bestAcc = null; const accs = [], brill = [];
@@ -313,68 +499,294 @@
     }
     brill.sort((x, y) => (y.b.deficit - x.b.deficit) || (y.b.wa - x.b.wa));
     const avgAcc = accs.length ? accs.reduce((a, b) => a + b, 0) / accs.length : null;
-    return { wins, bigWin, fastMate, bestAcc, brill, avgAcc };
+    return { wins, losses, draws, bigWin, fastMate, bestAcc, brill, avgAcc };
   }
 
-  const meta = (g) => `${cap(g.timeClass)}${g.ended ? ", " + new Date(g.ended * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : ""}`;
+  const dateOf = (g) => (g.ended ? new Date(g.ended * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "");
+  const meta = (g) => `${cap(g.timeClass)}${g.ended ? ", " + dateOf(g) : ""}`;
   const link = (g) => `<a href="${esc(g.url)}" target="_blank" rel="noopener">Open the game on chess.com</a>`;
-  const brd = (g, fen, x) => `<div class="board">${boardSVG(fen, { flip: g.me === "black", ...(x || {}) })}</div>`;
+  const boardOnly = (fen, x) => `<div class="board">${boardSVG(fen, x || {})}</div>`;
+
+  // 11. Review board with its own prev/next arrows
+  function reviewBoard(g) {
+    return `<div class="board" data-board="1">${boardSVG(g.finalFen, { flip: g.me === "black" })}</div>
+      <div class="game-nav" data-html2canvas-ignore="true">
+        <button type="button" data-step="-1" aria-label="Previous move">‹</button>
+        <span class="review-text">Final position</span>
+        <button type="button" data-step="1" aria-label="Next move">›</button>
+      </div>`;
+  }
+
+  // 4. Rating journey
+  function ratingChart(list) {
+    const W = 300, H = 110, pad = 10;
+    const vals = list.map((g) => g.myRating);
+    const lo = Math.min.apply(null, vals) - 12, hi = Math.max.apply(null, vals) + 12;
+    const span = hi - lo || 1;
+    const x = (i) => pad + (vals.length === 1 ? (W - 2 * pad) / 2 : (i * (W - 2 * pad)) / (vals.length - 1));
+    const y = (v) => H - pad - ((v - lo) / span) * (H - 2 * pad);
+    const pts = vals.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+    const peakIdx = vals.indexOf(Math.max.apply(null, vals));
+    return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Your rating across these games">
+      <line class="rating-grid" x1="${pad}" y1="${H - pad}" x2="${W - pad}" y2="${H - pad}" vector-effect="non-scaling-stroke" />
+      <polyline class="rating-line" points="${pts}" vector-effect="non-scaling-stroke" />
+      <circle class="rating-peak" cx="${x(peakIdx).toFixed(1)}" cy="${y(vals[peakIdx]).toFixed(1)}" r="3.5" vector-effect="non-scaling-stroke" />
+    </svg>`;
+  }
+
+  // 8. How games end
+  const END_LABEL = { checkmate: "Checkmate", resign: "Resignation", time: "Timeout", draw: "Draw", other: "Other" };
+  function tallyEnds(list) {
+    const t = { checkmate: 0, resign: 0, time: 0, draw: 0, other: 0 };
+    for (const g of list) t[g.termination] = (t[g.termination] || 0) + 1;
+    return t;
+  }
+  function endBarHTML(title, t) {
+    const order = ["checkmate", "resign", "time", "draw", "other"];
+    const total = order.reduce((a, k) => a + t[k], 0);
+    if (!total) return `<div class="end-block"><div class="end-head"><span>${title}</span><span>—</span></div><div class="end-bar"></div></div>`;
+    const segs = order.filter((k) => t[k]).map((k) => `<span class="end-seg ${k}" style="width:${((t[k] / total) * 100).toFixed(1)}%"></span>`).join("");
+    const legend = order.filter((k) => t[k]).map((k) => `<span><i class="lg ${k}"></i>${END_LABEL[k]} ${Math.round((t[k] / total) * 100)}%</span>`).join("");
+    return `<div class="end-block"><div class="end-head"><span>${title}</span><span>${total} games</span></div>
+      <div class="end-bar">${segs}</div><div class="end-legend">${legend}</div></div>`;
+  }
+
+  // 9. Streaks & advice
+  function streaks(games) {
+    const chrono = games.slice().sort((a, b) => (a.ended || 0) - (b.ended || 0));
+    let curW = 0, curL = 0, bestW = 0, bestL = 0;
+    let afterLoss = 0, afterLossWins = 0, prevLoss = false;
+    for (const g of chrono) {
+      const o = outcome(g);
+      if (o === "win") { curW++; curL = 0; } else if (o === "loss") { curL++; curW = 0; } else { curW = 0; curL = 0; }
+      bestW = Math.max(bestW, curW); bestL = Math.max(bestL, curL);
+      if (prevLoss) { afterLoss++; if (o === "win") afterLossWins++; }
+      prevLoss = o === "loss";
+    }
+    return { bestW, bestL, afterLoss, afterLossWins };
+  }
+  function adviceFor(stk) {
+    const p = stk.afterLoss ? Math.round((stk.afterLossWins / stk.afterLoss) * 100) : null;
+    if (stk.bestL >= 3) return `Your longest slide was ${stk.bestL} losses in a row. After two losses, take a 15-minute break and come back with a clear head.`;
+    if (p != null && stk.afterLoss >= 3) {
+      if (p >= 55) return `You win ${p}% of the games right after a loss. Losing doesn't tilt you — keep playing your normal game.`;
+      return `You win only ${p}% of the games right after a loss. When you drop one, take a short break before queueing again.`;
+    }
+    return "Not enough games here to spot a pattern yet. Play a few more and this slide fills in.";
+  }
 
   function slides() {
-    const d = derive(), n = state.games.length, w = d.wins.length;
-    const l = state.games.filter((g) => outcome(g) === "loss").length;
+    const games = state.games, n = games.length;
+    const d = derive();
+    const chrono = games.slice().sort((a, b) => (a.ended || 0) - (b.ended || 0));
     const S = [];
-    S.push({ t: `@${esc(state.user)}`, h: `${w} won, ${l} lost, ${n - w - l} drawn`,
-      m: `Your last ${n} games${d.avgAcc != null ? `, ${d.avgAcc.toFixed(1)}% average accuracy` : ""}.`, b: `<div class="board">${boardSVG(START_FEN)}</div>` });
 
-    if (d.bigWin) { const g = d.bigWin, diff = g.oppRating - g.myRating;
-      S.push({ t: "Highest-rated player you beat", h: `${esc(g.oppName)}, rated ${g.oppRating}`,
-        m: `${meta(g)}. You were ${g.myRating}, ${diff > 0 ? `${diff} points below them` : diff < 0 ? `${-diff} points above them` : "evenly matched"}. ${link(g)}`, b: brd(g, g.finalFen) });
-    } else S.push({ t: "Highest-rated player you beat", h: "No wins in these games", m: "" });
+    S.push({
+      t: "Your recent chess", cls: "bg-green",
+      h: `${n} games analyzed.`,
+      m: `Based on your last games${d.avgAcc != null ? `, ${d.avgAcc.toFixed(1)}% average accuracy` : ""}. Swipe for the full story.`,
+      b: `<div class="stat-grid">
+        <div class="stat-box"><span class="stat-number">${d.wins.length}</span><span class="stat-label">won</span></div>
+        <div class="stat-box"><span class="stat-number">${d.draws.length}</span><span class="stat-label">drawn</span></div>
+        <div class="stat-box"><span class="stat-number">${d.losses.length}</span><span class="stat-label">lost</span></div>
+      </div>`,
+    });
 
-    if (d.bestAcc) { const g = d.bestAcc.g;
-      S.push({ t: "Your most accurate game", h: `${d.bestAcc.acc.toFixed(1)}% vs ${esc(g.oppName)}`,
-        m: `${meta(g)}, ${g.myMoves} moves, ${{ win: "a win", draw: "a draw", loss: "a loss" }[outcome(g)]}. ${link(g)}`, b: brd(g, g.finalFen) });
-    } else S.push({ t: "Your most accurate game", h: "Unavailable", m: state.engineFailed ? "The engine didn't load." : "Not enough analysed moves." });
+    // 1. All-time record
+    const st = state.stats;
+    const allW = st ? st.win : d.wins.length;
+    const allL = st ? st.loss : d.losses.length;
+    const allD = st ? st.draw : d.draws.length;
+    const allN = st ? st.total : n;
+    S.push({
+      t: st ? "All-time record" : "This recap", cls: "bg-sand",
+      h: `${allN.toLocaleString()} games`,
+      m: st ? `Every rated game on chess.com. You win ${pct(allW, allN)}% of them${st.best ? `, with a peak rating of ${st.best.rating}` : ""}.` : "Counting the games in this recap.",
+      b: `<div class="stat-grid">
+        <div class="stat-box"><span class="stat-number">${allW.toLocaleString()}</span><span class="stat-label">Wins</span></div>
+        <div class="stat-box"><span class="stat-number">${allD.toLocaleString()}</span><span class="stat-label">Draws</span></div>
+        <div class="stat-box"><span class="stat-number">${allL.toLocaleString()}</span><span class="stat-label">Losses</span></div>
+      </div>`,
+    });
 
-    if (d.brill.length) { const c = d.brill[0], more = d.brill.slice(1, 5).map((x) => `${x.b.moveNo}. ${esc(x.b.san)}`).join(", ");
-      S.push({ t: "Brilliant moves", h: `${d.brill.length} found`,
+    // 4. Rating journey
+    const rated = chrono.filter((g) => g.myRating > 0);
+    if (rated.length >= 2) {
+      const peak = rated.reduce((a, b) => (b.myRating > a.myRating ? b : a));
+      const first = rated[0], last = rated[rated.length - 1];
+      const diff = last.myRating - first.myRating;
+      S.push({
+        t: "Rating journey", cls: "bg-black",
+        h: `Peak ${peak.myRating}`,
+        m: `${rated.length} games from ${first.myRating} to ${last.myRating} (${diff >= 0 ? "+" : ""}${diff}). Your best was ${dateOf(peak)}.`,
+        b: `<div class="rating-chart">${ratingChart(rated)}</div>`,
+      });
+    } else {
+      S.push({ t: "Rating journey", cls: "bg-black", h: "Not enough rated games", m: "Play a few more and your rating curve will appear here." });
+    }
+
+    // 5. Biggest win
+    if (d.bigWin) {
+      const g = d.bigWin, diff = g.oppRating - g.myRating;
+      const mvs = Math.ceil(g.moves.length / 2);
+      const how = g.mate ? "Checkmate" : g.termination === "time" ? "Won on time" : g.termination === "resign" ? "Won by resignation" : "Finished";
+      S.push({
+        t: "Biggest win", cls: "bg-beige",
+        h: `${esc(g.oppName)}, rated ${g.oppRating}`,
+        m: `${meta(g)}. ${how} in ${mvs} moves. You were rated ${g.myRating}, ${diff > 0 ? `${diff} below them` : diff < 0 ? `${-diff} above them` : "evenly matched"}. ${link(g)}`,
+        b: reviewBoard(g), game: g,
+      });
+    } else {
+      S.push({ t: "Biggest win", cls: "bg-beige", h: "No wins in these games", m: "" });
+    }
+
+    // most accurate game
+    if (d.bestAcc) {
+      const g = d.bestAcc.g;
+      S.push({
+        t: "Your most accurate game", cls: "bg-offwhite",
+        h: `${d.bestAcc.acc.toFixed(1)}% vs ${esc(g.oppName)}`,
+        m: `${meta(g)}, ${g.myMoves} moves, ${{ win: "a win", draw: "a draw", loss: "a loss" }[outcome(g)]}. ${link(g)}`,
+        b: reviewBoard(g), game: g,
+      });
+    } else {
+      S.push({ t: "Your most accurate game", cls: "bg-offwhite", h: "Unavailable", m: state.engineFailed ? "The engine didn't load." : "Not enough analysed moves." });
+    }
+
+    // brilliant moves
+    if (d.brill.length) {
+      const c = d.brill[0], more = d.brill.slice(1, 5).map((x) => `${x.b.moveNo}. ${esc(x.b.san)}`).join(", ");
+      S.push({
+        t: "Brilliant moves", cls: "bg-green",
+        h: `${d.brill.length} found`,
         m: `Best one: move ${c.b.moveNo}, ${esc(c.b.san)} against ${esc(c.g.oppName)}. You gave up about ${c.b.deficit} points of material and the engine still liked your position.${more ? ` Also: ${more}.` : ""} ${link(c.g)}`,
-        b: brd(c.g, c.b.fenAfter, { from: c.b.from, to: c.b.to }) });
-    } else S.push({ t: "Brilliant moves", h: state.engineFailed ? "Unavailable" : "None this time", m: state.engineFailed ? "The engine didn't load." : "They are rare: a real sacrifice that also holds up." });
+        b: reviewBoard(c.g), game: c.g,
+      });
+    } else {
+      S.push({ t: "Brilliant moves", cls: "bg-green", h: state.engineFailed ? "Unavailable" : "None this time", m: state.engineFailed ? "The engine didn't load." : "They are rare: a real sacrifice that also holds up." });
+    }
 
-    if (d.fastMate) { const g = d.fastMate;
-      S.push({ t: "Fastest checkmate", h: `Mated ${esc(g.oppName)} in ${g.myMoves} moves`, m: `${meta(g)}, you played ${g.me}. ${link(g)}`, b: brd(g, g.finalFen) });
-    } else S.push({ t: "Fastest checkmate", h: "No mates", m: "You didn't win by checkmate in these games." });
+    // fastest checkmate
+    if (d.fastMate) {
+      const g = d.fastMate;
+      S.push({
+        t: "Fastest checkmate", cls: "bg-black",
+        h: `Mated ${esc(g.oppName)} in ${g.myMoves} moves`,
+        m: `${meta(g)}, you played ${g.me}. ${link(g)}`,
+        b: reviewBoard(g), game: g,
+      });
+    } else {
+      S.push({ t: "Fastest checkmate", cls: "bg-black", h: "No mates", m: "You didn't win by checkmate in these games." });
+    }
+
+    // 8. How games end
+    const winTally = tallyEnds(d.wins), lossTally = tallyEnds(d.losses);
+    const winTop = Object.keys(winTally).filter((k) => winTally[k]).sort((a, b) => winTally[b] - winTally[a])[0];
+    S.push({
+      t: "How games end", cls: "bg-sand",
+      h: d.wins.length ? `Wins mostly by ${(END_LABEL[winTop] || "checkmate").toLowerCase()}` : "No wins in this sample",
+      m: "How your wins finished, and how opponents beat you.",
+      b: endBarHTML("Your wins", winTally) + endBarHTML("Their wins", lossTally),
+    });
+
+    // 9. Streaks & advice
+    const stk = streaks(games);
+    S.push({
+      t: "Streaks & advice", cls: "bg-offwhite",
+      h: `${stk.bestW}-game win streak`,
+      m: adviceFor(stk),
+      b: `<div class="stat-grid">
+        <div class="stat-box"><span class="stat-number">${stk.bestW}</span><span class="stat-label">Longest win streak</span></div>
+        <div class="stat-box"><span class="stat-number">${stk.bestL}</span><span class="stat-label">Longest losing run</span></div>
+      </div>`,
+    });
+
     return S;
   }
 
-  let cur = 0, count = 0;
+  // ================= 3D circular carousel =================
+  let slideData = [], cur = 0, count = 0;
+
   function buildStory() {
-    const S = slides(); count = S.length; cur = 0;
-    $("#stage").innerHTML = S.map((s) => `<section class="slide"><h2>${s.t}</h2><p class="headline">${s.h}</p><p class="meta">${s.m}</p>${s.b || ""}</section>`).join("");
-    $("#dots").innerHTML = S.map((_, i) => `<button type="button" data-go="${i}" aria-label="Slide ${i + 1}"></button>`).join("");
-    position(); show("story");
+    slideData = slides(); count = slideData.length; cur = 0;
+    const stage = $("#stage");
+    stage.innerHTML = slideData.map((s, i) => `
+      <section class="slide ${s.cls || ""}" data-i="${i}">
+        <p class="eyebrow">${s.t}</p>
+        <h3 class="headline">${s.h}</h3>
+        ${s.m ? `<p class="meta">${s.m}</p>` : ""}
+        <div class="slide-content">${s.b || ""}</div>
+      </section>`).join("");
+    $("#dots").innerHTML = slideData.map((_, i) => `<button type="button" data-go="${i}" aria-label="Slide ${i + 1}"></button>`).join("");
+    slideData.forEach((s, i) => { if (s.game) { s.ply = s.game.moves.length; renderReview(i); } });
+    show("story");
+    stage.classList.add("dragging");
+    void stage.offsetWidth;
+    position();
+    nextFrame(() => stage.classList.remove("dragging"));
   }
+
+  let tiltX = 0, tiltY = 0, raf = 0;
   function position(dx = 0) {
-    const stage = $("#stage"), W = Math.max(stage.clientWidth * 0.7, 200);
-    [...stage.children].forEach((s, i) => {
-      const off = i - cur + dx / W;           // fractional while a finger is dragging
+    const stage = $("#stage");
+    const cards = [].slice.call(stage.children);
+    if (!cards.length) return;
+    const cardW = cards[0].offsetWidth || Math.min(window.innerWidth * 0.86, 380);
+    const R = Math.round(cardW * 1.42);
+    const STEP = 46;
+    cards.forEach((s, i) => {
+      const off = i - cur + dx / cardW;
       const a = Math.abs(off);
-      s.style.transform = a < 0.01 && !dx
-        ? "translateX(0) rotateX(var(--rx)) rotateY(var(--ry))"
-        : `translateX(${off * 58}%) rotateY(${-off * 40}deg) scale(${1 - Math.min(a, 1) * 0.18})`;
-      s.style.opacity = Math.max(0, 1 - a * 0.7);
+      const visible = a <= 2.05;
+      s.style.visibility = visible ? "visible" : "hidden";
+      s.style.opacity = visible ? String(clamp(1 - a * 0.26, 0, 1)) : "0";
+      const tilt = i === cur && !stage.classList.contains("dragging") && (tiltX || tiltY)
+        ? ` rotateX(${tiltX.toFixed(2)}deg) rotateY(${tiltY.toFixed(2)}deg)`
+        : "";
+      s.style.transform = `translateZ(${-R}px) rotateY(${(off * STEP).toFixed(2)}deg) translateZ(${R}px)${tilt}`;
       s.style.pointerEvents = i === cur ? "auto" : "none";
-      s.setAttribute("aria-hidden", i !== cur);
+      s.setAttribute("aria-hidden", i === cur ? "false" : "true");
     });
-    [...$("#dots").children].forEach((b, i) => b.setAttribute("aria-current", i === cur));
+    [].slice.call($("#dots").children).forEach((b, i) => b.setAttribute("aria-current", i === cur));
   }
-  const go = (i) => { cur = Math.max(0, Math.min(count - 1, i)); position(); };
+
+  function go(i) {
+    const next = clamp(i, 0, count - 1);
+    if (next !== cur) playSound("swipe");
+    cur = next; position();
+  }
+
+  function renderReview(i) {
+    const s = slideData[i];
+    if (!s || !s.game) return;
+    const g = s.game;
+    const el = document.querySelector(`#stage .slide[data-i="${i}"]`);
+    if (!el) return;
+    const boardEl = el.querySelector("[data-board]");
+    if (!boardEl) return;
+    s.ply = clamp(typeof s.ply === "number" ? s.ply : g.moves.length, 0, g.moves.length);
+    const mv = s.ply > 0 ? g.moves[s.ply - 1] : null;
+    boardEl.innerHTML = boardSVG(g.fens[s.ply] || START_FEN, {
+      flip: g.me === "black", from: mv ? mv.from : null, to: mv ? mv.to : null,
+    });
+    const label = el.querySelector(".review-text");
+    if (label) {
+      label.textContent = s.ply === 0 ? "Start position"
+        : `Move ${Math.ceil(s.ply / 2)}${s.ply % 2 ? "." : "\u2026"} ${mv.san}${s.ply === g.moves.length ? " \u00b7 final" : ""}`;
+    }
+  }
+  function reviewStep(i, delta) {
+    const s = slideData[i];
+    if (!s || !s.game) return;
+    s.ply = clamp((typeof s.ply === "number" ? s.ply : s.game.moves.length) + delta, 0, s.game.moves.length);
+    renderReview(i);
+  }
+
   $("#dots").addEventListener("click", (e) => { const b = e.target.closest("[data-go]"); if (b) go(Number(b.dataset.go)); });
   document.addEventListener("keydown", (e) => {
     if (views.story.hidden) return;
     if (e.key === "ArrowRight") go(cur + 1); else if (e.key === "ArrowLeft") go(cur - 1);
+    else if (e.key === "Escape") show("analyze");
   });
 
   // Swipe / drag (touch, pen and mouse)
@@ -393,8 +805,7 @@
       if (Math.abs(dy) > Math.abs(dx)) { drag = null; return; } // a vertical scroll, leave it alone
       drag.locked = true; moved = true;
       stageEl.classList.add("dragging");
-      try { stageEl.setPointerCapture(e.pointerId); } catch (_)
- {}
+      try { stageEl.setPointerCapture(e.pointerId); } catch (_) {}
     }
     // resist dragging past the first or last slide
     const atEdge = (dx > 0 && cur === 0) || (dx < 0 && cur === count - 1);
@@ -414,18 +825,67 @@
   // a swipe that starts on a link should not open it
   stageEl.addEventListener("click", (e) => { if (moved) { e.preventDefault(); e.stopPropagation(); moved = false; } }, true);
 
-  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  $("#stage").addEventListener("mousemove", (e) => {
-    if (reduce || drag) return;
-    const r = e.currentTarget.getBoundingClientRect();
-    e.currentTarget.style.setProperty("--ry", ((e.clientX - r.left) / r.width - 0.5) * 10 + "deg");
-    e.currentTarget.style.setProperty("--rx", -((e.clientY - r.top) / r.height - 0.5) * 8 + "deg");
+  // 11. Review arrows and dots inside the stage
+  stageEl.addEventListener("click", (e) => {
+    const step = e.target.closest("[data-step]");
+    if (!step) return;
+    const slide = step.closest(".slide");
+    if (!slide) return;
+    reviewStep(Number(slide.dataset.i), Number(step.dataset.step));
   });
 
+  const reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  if (!reduce) {
+    stageEl.addEventListener("mousemove", (e) => {
+      if (drag) return;
+      const r = e.currentTarget.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      tiltY = ((e.clientX - r.left) / r.width - 0.5) * 8;
+      tiltX = -((e.clientY - r.top) / r.height - 0.5) * 6;
+      if (!raf) raf = nextFrame(() => { raf = 0; position(); });
+    });
+    stageEl.addEventListener("mouseleave", () => { tiltX = 0; tiltY = 0; position(); });
+  }
+  window.addEventListener("resize", () => { if (!views.story.hidden) position(); });
+
+  // 10. Download the current slide as an image
+  async function downloadCard() {
+    const btn = $("#dl-btn");
+    const slide = document.querySelector(`#stage .slide[data-i="${cur}"]`);
+    if (!slide) return;
+    if (typeof html2canvas !== "function") { btn.textContent = "Image library blocked"; setTimeout(() => (btn.textContent = "⬇ Save image"), 1800); return; }
+    const w = slide.offsetWidth, h = slide.offsetHeight;
+    const clone = slide.cloneNode(true);
+    clone.style.cssText += `;position:fixed;left:-12000px;top:0;width:${w}px;height:${h}px;margin:0;transform:none;visibility:visible;opacity:1;transition:none;`;
+    document.body.appendChild(clone);
+    try {
+      const canvas = await html2canvas(clone, { backgroundColor: null, scale: 2, logging: false, useCORS: true });
+      canvas.toBlob((blob) => {
+        if (!blob) return;
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `chess-ai-${state ? state.user : "recap"}-${cur + 1}.png`;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+        playSound("success");
+        btn.textContent = "Saved!";
+        setTimeout(() => (btn.textContent = "⬇ Save image"), 1600);
+      }, "image/png");
+    } catch (_) {
+      btn.textContent = "Save failed";
+      setTimeout(() => (btn.textContent = "⬇ Save image"), 1800);
+    } finally {
+      clone.remove();
+    }
+  }
+
   $("#open-story").addEventListener("click", buildStory);
-  $("#again").addEventListener("click", () => show("dash"));
+  $("#close-story").addEventListener("click", () => show("analyze"));
+  $("#dl-btn").addEventListener("click", downloadCard);
+  $("#again").addEventListener("click", () => { show("dash"); });
   $("#copy").addEventListener("click", async (e) => {
     const d = derive(), L = [`My chess.com recap (last ${state.games.length} games)`];
+    if (state.stats) L.push(`All-time: ${state.stats.win} wins, ${state.stats.draw} draws, ${state.stats.loss} losses`);
     if (d.bigWin) L.push(`Highest-rated win: ${d.bigWin.oppName} (${d.bigWin.oppRating})`);
     if (d.bestAcc) L.push(`Best accuracy: ${d.bestAcc.acc.toFixed(1)}% vs ${d.bestAcc.g.oppName}`);
     if (!state.engineFailed) L.push(`Brilliant moves: ${d.brill.length}`);

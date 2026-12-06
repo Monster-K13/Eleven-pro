@@ -76,14 +76,21 @@
     </section>
 
     <section id="v-story" class="view" hidden>
-      <div id="stage" class="stage3d"></div>
-      <div class="nav"><div id="dots" class="dots"></div></div>
-      <p class="hint">Swipe left or right</p>
-      <div class="btns">
-        <button id="copy" class="btn ghost" type="button">Copy recap as text</button>
-        <button id="again" class="btn ghost" type="button">Analyse another player</button>
+      <div class="story-top">
+        <button id="dl-btn" class="btn" type="button">⬇ Save image</button>
+        <button id="close-story" class="btn ghost" type="button">✕ Close</button>
       </div>
-      <p class="fine">Accuracy uses the Lichess win-probability curve, so it will not match chess.com's number exactly. A brilliant move here is a real material sacrifice that the engine still rates as sound. It is a close cousin of chess.com's rule, not a copy.</p>
+      <div class="stage-container">
+        <div id="stage" class="stage3d"></div>
+      </div>
+      <div class="story-bottom">
+        <div id="dots" class="dots"></div>
+        <div class="btns">
+          <button id="copy" class="btn ghost" type="button">Copy recap as text</button>
+          <button id="again" class="btn ghost" type="button">Analyse another player</button>
+        </div>
+        <p class="fine">Swipe, drag or use the arrow keys. Accuracy uses the Lichess win-probability curve, so it will not match chess.com's number exactly. A brilliant move here is a real material sacrifice that the engine still rates as sound. It is a close cousin of chess.com's rule, not a copy.</p>
+      </div>
     </section>
   </main>
 
@@ -91,6 +98,8 @@
   <script>window.Chess || document.write('<script src="https://cdn.jsdelivr.net/npm/chess.js@0.10.3/chess.js"><\/script>')</script>
   <script src="board.js"></script>
   <script src="engine.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+  <script>window.html2canvas || document.write('<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"><\/script>')</script>
   <script src="app.js"></script>
 </body>
 </html>

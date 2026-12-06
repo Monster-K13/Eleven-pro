@@ -41,6 +41,25 @@
       await p;
     }
 
+    /** Returns the engine's best move in the position as UCI, e.g. "e2e4". */
+    bestMove(fen, depth, movetime) {
+      return new Promise((resolve, reject) => {
+        const stopTimer = setTimeout(() => this.send("stop"), movetime + 3000);
+        const failTimer = setTimeout(() => { cleanup(); reject(new Error("engine timeout")); }, movetime + 12000);
+        const cleanup = () => { clearTimeout(stopTimer); clearTimeout(failTimer); this.listeners.delete(fn); };
+        const fn = (line) => {
+          if (!line.startsWith("bestmove")) return;
+          cleanup();
+          const m = line.split(/\s+/)[1];
+          if (m && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(m)) resolve(m);
+          else reject(new Error("no move"));
+        };
+        this.listeners.add(fn);
+        this.send("position fen " + fen);
+        this.send(`go depth ${depth} movetime ${movetime}`);
+      });
+    }
+
     /** Returns the evaluation in centipawns from White's point of view. */
     evaluate(fen, depth, movetime) {
       return new Promise((resolve, reject) => {
@@ -173,6 +192,7 @@
     const sgn = mine === "w" ? 1 : -1;
     const accs = [];
     const brilliants = [];
+    const blunders = [];
 
     for (let j = START; j < n; j++) {
       const m = game.moves[j];
@@ -180,6 +200,14 @@
       const wb = winPct(sgn * evals[j]);
       const wa = winPct(sgn * evals[j + 1]);
       accs.push(moveAccuracy(wb, wa));
+
+      // A real blunder: a position you were fine in, and the move threw it away.
+      if (j >= 8 && j + 1 < n && wb >= 35 && wb - wa >= 15) {
+        blunders.push({
+          ply: j, moveNo: Math.floor(j / 2) + 1, san: m.san, from: m.from, to: m.to,
+          fenAfter: game.fens[j + 1], drop: Math.round(wb - wa),
+        });
+      }
 
       const quietEnough = wb - wa <= 2;      // the move is (nearly) the engine's choice
       const notCrushing = wb < 85;           // there was something to find
@@ -197,6 +225,7 @@
     }
 
     const accuracy = accs.length >= 10 ? accs.reduce((a, b) => a + b, 0) / accs.length : null;
-    return { accuracy, brilliants, analyzed: accs.length };
+    blunders.sort((a, b) => b.drop - a.drop);
+    return { accuracy, brilliants, blunders: blunders.slice(0, 3), analyzed: accs.length };
   };
 })();
