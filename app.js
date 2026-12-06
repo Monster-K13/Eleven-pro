@@ -394,3 +394,47 @@
       drag.locked = true; moved = true;
       stageEl.classList.add("dragging");
       try { stageEl.setPointerCapture(e.pointerId); } catch (_)
+ {}
+    }
+    // resist dragging past the first or last slide
+    const atEdge = (dx > 0 && cur === 0) || (dx < 0 && cur === count - 1);
+    drag.dx = atEdge ? dx * 0.3 : dx;
+    position(drag.dx);
+  });
+  const endDrag = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const { dx, t, locked } = drag; drag = null;
+    stageEl.classList.remove("dragging");
+    if (!locked) return;
+    const fast = Math.abs(dx) / Math.max(performance.now() - t, 1) > 0.5; // px per ms
+    if (Math.abs(dx) > 60 || (fast && Math.abs(dx) > 20)) go(cur + (dx < 0 ? 1 : -1)); else go(cur);
+  };
+  stageEl.addEventListener("pointerup", endDrag);
+  stageEl.addEventListener("pointercancel", endDrag);
+  // a swipe that starts on a link should not open it
+  stageEl.addEventListener("click", (e) => { if (moved) { e.preventDefault(); e.stopPropagation(); moved = false; } }, true);
+
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  $("#stage").addEventListener("mousemove", (e) => {
+    if (reduce || drag) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    e.currentTarget.style.setProperty("--ry", ((e.clientX - r.left) / r.width - 0.5) * 10 + "deg");
+    e.currentTarget.style.setProperty("--rx", -((e.clientY - r.top) / r.height - 0.5) * 8 + "deg");
+  });
+
+  $("#open-story").addEventListener("click", buildStory);
+  $("#again").addEventListener("click", () => show("dash"));
+  $("#copy").addEventListener("click", async (e) => {
+    const d = derive(), L = [`My chess.com recap (last ${state.games.length} games)`];
+    if (d.bigWin) L.push(`Highest-rated win: ${d.bigWin.oppName} (${d.bigWin.oppRating})`);
+    if (d.bestAcc) L.push(`Best accuracy: ${d.bestAcc.acc.toFixed(1)}% vs ${d.bestAcc.g.oppName}`);
+    if (!state.engineFailed) L.push(`Brilliant moves: ${d.brill.length}`);
+    if (d.fastMate) L.push(`Fastest checkmate: ${d.fastMate.myMoves} moves vs ${d.fastMate.oppName}`);
+    try { await navigator.clipboard.writeText(L.join("\n")); e.target.textContent = "Copied"; } catch (_) { e.target.textContent = "Couldn't copy"; }
+    setTimeout(() => (e.target.textContent = "Copy recap as text"), 1800);
+  });
+
+  loadPuzzle(0);
+  const q = new URLSearchParams(location.search).get("user");
+  if (q) { $("#user").value = q; start(q.trim().toLowerCase()); }
+})();
