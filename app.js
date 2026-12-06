@@ -704,56 +704,97 @@
     return S;
   }
 
-  // ================= 3D circular carousel =================
+  // ================= Story player (7 seconds a card, hold to pause) =================
+  const STORY_MS = 7000, TAP_MS = 320;
   let slideData = [], cur = 0, count = 0;
+  let playing = false, pos = 0, lastTick = 0, raf = 0, endOpen = false, press = null;
+
+  const barsEl = $("#bars"), stageEl = $("#stage"), endEl = $("#story-end"), hintEl = $("#story-hint");
+  const HINT = "Hold to pause · tap for the next card";
+  const note = (msg) => { if (hintEl) hintEl.textContent = msg; };
+
+  function paintBars() {
+    const frac = clamp(pos / STORY_MS, 0, 1) * 100;
+    [].slice.call(barsEl.children).forEach((b, i) => {
+      b.style.setProperty("--fill", i < cur ? "100%" : i === cur ? `${frac.toFixed(2)}%` : "0%");
+      b.setAttribute("aria-current", i === cur ? "true" : "false");
+    });
+  }
+
+  function showCard(i) {
+    [].slice.call(stageEl.children).forEach((s, j) => {
+      s.classList.toggle("on", j === i);
+      s.setAttribute("aria-hidden", j === i ? "false" : "true");
+    });
+    paintBars();
+  }
+
+  function frame(now) {
+    raf = 0;
+    if (!playing) return;
+    if (!lastTick) lastTick = now;
+    pos += Math.min(now - lastTick, 250);
+    lastTick = now;
+    if (pos >= STORY_MS) { pos = STORY_MS; paintBars(); advance(true); }
+    else paintBars();
+    if (playing && !raf) raf = requestAnimationFrame(frame);
+  }
+  function play() {
+    if (playing || endOpen || document.hidden) return;
+    playing = true; lastTick = 0; note(HINT);
+    if (!raf) raf = requestAnimationFrame(frame);
+  }
+  function pause() {
+    if (!playing) return;
+    playing = false; lastTick = 0;
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    note("Paused · let go to keep going");
+  }
+
+  function go(i, silent) {
+    const next = clamp(i, 0, count - 1);
+    if (next !== cur && !silent) playSound("swipe");
+    cur = next; pos = 0;
+    showCard(cur);
+    if (!endOpen) play();
+  }
+  function advance(silent) {
+    if (endOpen) return;
+    if (cur >= count - 1) { pos = STORY_MS; paintBars(); finish(); return; }
+    go(cur + 1, silent);
+  }
+  function finish() {
+    pause();
+    endOpen = true;
+    endEl.hidden = false;
+    if (hintEl) hintEl.hidden = true;
+    playSound("success");
+  }
 
   function buildStory() {
-    slideData = slides(); count = slideData.length; cur = 0;
-    const stage = $("#stage");
-    stage.innerHTML = slideData.map((s, i) => `
-      <section class="slide ${s.cls || ""}" data-i="${i}">
-        <p class="eyebrow">${s.t}</p>
-        <h3 class="headline">${s.h}</h3>
-        ${s.m ? `<p class="meta">${s.m}</p>` : ""}
-        <div class="slide-content">${s.b || ""}</div>
+    slideData = slides(); count = slideData.length; cur = 0; pos = 0; endOpen = false;
+    endEl.hidden = true; if (hintEl) hintEl.hidden = false;
+    stageEl.innerHTML = slideData.map((s, i) => `
+      <section class="slide ${s.cls || ""}" data-i="${i}" aria-hidden="true">
+        <div class="slide-inner">
+          <p class="eyebrow">${s.t}</p>
+          <h3 class="headline">${s.h}</h3>
+          ${s.m ? `<p class="meta">${s.m}</p>` : ""}
+          <div class="slide-content">${s.b || ""}</div>
+        </div>
       </section>`).join("");
-    $("#dots").innerHTML = slideData.map((_, i) => `<button type="button" data-go="${i}" aria-label="Slide ${i + 1}"></button>`).join("");
+    barsEl.innerHTML = slideData.map((_, i) => `<button type="button" data-go="${i}" aria-current="false" aria-label="Card ${i + 1} of ${count}"><i></i></button>`).join("");
     slideData.forEach((s, i) => { if (s.game) { s.ply = s.game.moves.length; renderReview(i); } });
     show("story");
-    stage.classList.add("dragging");
-    void stage.offsetWidth;
-    position();
-    nextFrame(() => stage.classList.remove("dragging"));
+    showCard(0);
+    play();
   }
 
-  let tiltX = 0, tiltY = 0, raf = 0;
-  function position(dx = 0) {
-    const stage = $("#stage");
-    const cards = [].slice.call(stage.children);
-    if (!cards.length) return;
-    const cardW = cards[0].offsetWidth || Math.min(window.innerWidth * 0.86, 380);
-    const R = Math.round(cardW * 1.42);
-    const STEP = 46;
-    cards.forEach((s, i) => {
-      const off = i - cur + dx / cardW;
-      const a = Math.abs(off);
-      const visible = a <= 2.05;
-      s.style.visibility = visible ? "visible" : "hidden";
-      s.style.opacity = visible ? String(clamp(1 - a * 0.26, 0, 1)) : "0";
-      const tilt = i === cur && !stage.classList.contains("dragging") && (tiltX || tiltY)
-        ? ` rotateX(${tiltX.toFixed(2)}deg) rotateY(${tiltY.toFixed(2)}deg)`
-        : "";
-      s.style.transform = `translateZ(${-R}px) rotateY(${(off * STEP).toFixed(2)}deg) translateZ(${R}px)${tilt}`;
-      s.style.pointerEvents = i === cur ? "auto" : "none";
-      s.setAttribute("aria-hidden", i === cur ? "false" : "true");
-    });
-    [].slice.call($("#dots").children).forEach((b, i) => b.setAttribute("aria-current", i === cur));
-  }
-
-  function go(i) {
-    const next = clamp(i, 0, count - 1);
-    if (next !== cur) playSound("swipe");
-    cur = next; position();
+  function closeStory() {
+    playing = false; lastTick = 0;
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    endOpen = false; endEl.hidden = true;
+    show("analyze");
   }
 
   function renderReview(i) {
@@ -782,50 +823,40 @@
     renderReview(i);
   }
 
-  $("#dots").addEventListener("click", (e) => { const b = e.target.closest("[data-go]"); if (b) go(Number(b.dataset.go)); });
+  barsEl.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-go]");
+    if (b) go(Number(b.dataset.go));
+  });
+
   document.addEventListener("keydown", (e) => {
     if (views.story.hidden) return;
-    if (e.key === "ArrowRight") go(cur + 1); else if (e.key === "ArrowLeft") go(cur - 1);
-    else if (e.key === "Escape") show("analyze");
+    if (endOpen) { if (e.key === "Escape") closeStory(); return; }
+    if (e.key === "ArrowRight") { e.preventDefault(); advance(false); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); go(cur - 1); }
+    else if (e.key === " " || e.key === "Spacebar") { e.preventDefault(); if (playing) pause(); else play(); }
+    else if (e.key === "Escape") closeStory();
   });
 
-  // Swipe / drag (touch, pen and mouse)
-  let drag = null, moved = false;
-  const stageEl = $("#stage");
+  // Hold the screen to pause; a quick tap moves to the next card
   stageEl.addEventListener("pointerdown", (e) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
-    drag = { x: e.clientX, y: e.clientY, t: performance.now(), dx: 0, id: e.pointerId, locked: false };
-    moved = false;
+    if (endOpen || e.target.closest("button, a, input, select, textarea")) return;
+    press = { x: e.clientX, y: e.clientY, t: performance.now() };
+    pause();
+    try { stageEl.setPointerCapture(e.pointerId); } catch (_) {}
   });
-  stageEl.addEventListener("pointermove", (e) => {
-    if (!drag || e.pointerId !== drag.id) return;
-    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-    if (!drag.locked) {
-      if (Math.abs(dx) < 8) return;
-      if (Math.abs(dy) > Math.abs(dx)) { drag = null; return; } // a vertical scroll, leave it alone
-      drag.locked = true; moved = true;
-      stageEl.classList.add("dragging");
-      try { stageEl.setPointerCapture(e.pointerId); } catch (_) {}
-    }
-    // resist dragging past the first or last slide
-    const atEdge = (dx > 0 && cur === 0) || (dx < 0 && cur === count - 1);
-    drag.dx = atEdge ? dx * 0.3 : dx;
-    position(drag.dx);
-  });
-  const endDrag = (e) => {
-    if (!drag || e.pointerId !== drag.id) return;
-    const { dx, t, locked } = drag; drag = null;
-    stageEl.classList.remove("dragging");
-    if (!locked) return;
-    const fast = Math.abs(dx) / Math.max(performance.now() - t, 1) > 0.5; // px per ms
-    if (Math.abs(dx) > 60 || (fast && Math.abs(dx) > 20)) go(cur + (dx < 0 ? 1 : -1)); else go(cur);
+  const release = (e, cancelled) => {
+    if (!press) return;
+    const dt = performance.now() - press.t;
+    const far = Math.abs(e.clientX - press.x) > 14 || Math.abs(e.clientY - press.y) > 14;
+    press = null;
+    if (!cancelled && dt < TAP_MS && !far) advance(false); else play();
   };
-  stageEl.addEventListener("pointerup", endDrag);
-  stageEl.addEventListener("pointercancel", endDrag);
-  // a swipe that starts on a link should not open it
-  stageEl.addEventListener("click", (e) => { if (moved) { e.preventDefault(); e.stopPropagation(); moved = false; } }, true);
+  stageEl.addEventListener("pointerup", (e) => release(e, false));
+  stageEl.addEventListener("pointercancel", (e) => release(e, true));
+  stageEl.addEventListener("contextmenu", (e) => { if (!views.story.hidden) e.preventDefault(); });
 
-  // 11. Review arrows and dots inside the stage
+  // Review arrows inside a board card
   stageEl.addEventListener("click", (e) => {
     const step = e.target.closest("[data-step]");
     if (!step) return;
@@ -834,19 +865,10 @@
     reviewStep(Number(slide.dataset.i), Number(step.dataset.step));
   });
 
-  const reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-  if (!reduce) {
-    stageEl.addEventListener("mousemove", (e) => {
-      if (drag) return;
-      const r = e.currentTarget.getBoundingClientRect();
-      if (!r.width || !r.height) return;
-      tiltY = ((e.clientX - r.left) / r.width - 0.5) * 8;
-      tiltX = -((e.clientY - r.top) / r.height - 0.5) * 6;
-      if (!raf) raf = nextFrame(() => { raf = 0; position(); });
-    });
-    stageEl.addEventListener("mouseleave", () => { tiltX = 0; tiltY = 0; position(); });
-  }
-  window.addEventListener("resize", () => { if (!views.story.hidden) position(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) { if (playing) pause(); }
+    else if (!views.story.hidden && !endOpen) play();
+  });
 
   // 10. Download the current slide as an image
   async function downloadCard() {
@@ -880,9 +902,23 @@
   }
 
   $("#open-story").addEventListener("click", buildStory);
-  $("#close-story").addEventListener("click", () => show("analyze"));
+  $("#close-story").addEventListener("click", closeStory);
   $("#dl-btn").addEventListener("click", downloadCard);
-  $("#again").addEventListener("click", () => { show("dash"); });
+  $("#improve").addEventListener("click", () => {
+    closeStory();
+    const panel = $("#pz-board") && $("#pz-board").closest(".panel");
+    if (panel) setTimeout(() => panel.scrollIntoView({ behavior: "smooth", block: "start" }), 80);
+  });
+  $("#replay").addEventListener("click", () => {
+    endOpen = false; endEl.hidden = true; if (hintEl) hintEl.hidden = false;
+    cur = 0; pos = 0; showCard(0); play();
+  });
+  $("#again").addEventListener("click", () => {
+    playing = false; lastTick = 0;
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    endOpen = false; endEl.hidden = true;
+    show("dash");
+  });
   $("#copy").addEventListener("click", async (e) => {
     const d = derive(), L = [`My chess.com recap (last ${state.games.length} games)`];
     if (state.stats) L.push(`All-time: ${state.stats.win} wins, ${state.stats.draw} draws, ${state.stats.loss} losses`);

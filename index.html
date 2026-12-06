@@ -76,20 +76,24 @@
     </section>
 
     <section id="v-story" class="view" hidden>
+      <div id="bars" class="story-bars" aria-label="Recap cards"></div>
       <div class="story-top">
         <button id="dl-btn" class="btn" type="button">⬇ Save image</button>
         <button id="close-story" class="btn ghost" type="button">✕ Close</button>
       </div>
-      <div class="stage-container">
-        <div id="stage" class="stage3d"></div>
-      </div>
-      <div class="story-bottom">
-        <div id="dots" class="dots"></div>
-        <div class="btns">
-          <button id="copy" class="btn ghost" type="button">Copy recap as text</button>
+      <div id="stage" class="story-stage"></div>
+      <p id="story-hint" class="story-hint">Hold to pause · tap for the next card</p>
+      <div id="story-end" class="story-end" hidden>
+        <p class="eyebrow">That's your recap</p>
+        <h2 class="end-title">Ready to win more?</h2>
+        <p class="meta">You know the story of your last games. Now fix the pattern: solve the positions you blundered, one puzzle at a time.</p>
+        <button id="improve" class="btn improve" type="button">Let's improve skills</button>
+        <div class="end-actions">
+          <button id="replay" class="btn ghost" type="button">↻ Watch the recap again</button>
           <button id="again" class="btn ghost" type="button">Analyse another player</button>
+          <button id="copy" class="btn ghost" type="button">Copy recap as text</button>
         </div>
-        <p class="fine">Swipe, drag or use the arrow keys. Accuracy uses the Lichess win-probability curve, so it will not match chess.com's number exactly. A brilliant move here is a real material sacrifice that the engine still rates as sound. It is a close cousin of chess.com's rule, not a copy.</p>
+        <p class="fine">Accuracy uses the Lichess win-probability curve, so it will not match chess.com's number exactly. A brilliant move here is a real material sacrifice that the engine still rates as sound. It is a close cousin of chess.com's rule, not a copy.</p>
       </div>
     </section>
   </main>
